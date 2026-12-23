@@ -46,7 +46,19 @@ function cellPath(td: Element, root: Element): number[] {
   return node === root ? path : [];
 }
 
-const cellKey = (blockId: string, path: number[]) => `${blockId}|${path.join('.')}`;
+/**
+ * Applies a cell edit against a clone of the live block element so any active
+ * table sort order and sort attributes are preserved, and the child-index path
+ * matches the exact row the reader double-clicked.
+ */
+function applyCellEdit(root: Element, path: number[], text: string): string | null {
+  const clone = root.cloneNode(true) as Element;
+  let node: Element | null = clone;
+  for (const step of path) node = node?.children[step] ?? null;
+  if (!node) return null;
+  node.textContent = text;
+  return clone.innerHTML;
+}
 
 /**
  * The cell under a double-click, if it is one the reader is allowed to change.
@@ -259,9 +271,10 @@ export default function Viewer({ html, name, onReset }: { html: string; name: st
     setEditingSection({ id: section.id, text: sectionToText({ ...section, blocks }) });
   }, []);
 
-  // A cell edit is applied to the block's HTML rather than to the DOM directly,
-  // so the cell keeps its spans, widths and nested content and React stays the
-  // single owner of that markup.
+  // A cell edit snapshots the block's live HTML (so any in-place table sort
+  // order and sort attributes are kept) and writes the updated cell text into
+  // that clone. React stays the single owner of the markup and the path always
+  // resolves against the row order the reader actually double-clicked.
   const [cellEdits, setCellEdits] = useState<Map<string, string>>(() => new Map());
   const [editingCell, setEditingCell] = useState<{ blockId: string; path: number[]; text: string } | null>(null);
   const [cellBox, setCellBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
@@ -301,20 +314,7 @@ export default function Viewer({ html, name, onReset }: { html: string; name: st
   }, [cellEdits, edits]);
 
   const renderBlockHtml = useCallback(
-    (block: Block): string => {
-      const prefix = `${block.id}|`;
-      const entries = [...cellEdits].filter(([key]) => key.startsWith(prefix));
-      if (entries.length === 0) return block.html;
-      const doc = new DOMParser().parseFromString(`<div>${block.html}</div>`, 'text/html');
-      const root = doc.body.firstElementChild;
-      if (!root) return block.html;
-      for (const [key, text] of entries) {
-        let node: Element | null = root;
-        for (const step of key.slice(prefix.length).split('.')) node = node?.children[Number(step)] ?? null;
-        if (node) node.textContent = text;
-      }
-      return root.innerHTML;
-    },
+    (block: Block): string => cellEdits.get(block.id) ?? block.html,
     [cellEdits]
   );
 
@@ -762,9 +762,13 @@ export default function Viewer({ html, name, onReset }: { html: string; name: st
               initial={editingCell.text}
               onCancel={closeCellEditor}
               onSave={(text) => {
-                setCellEdits((prev) =>
-                  new Map(prev).set(cellKey(editingCell.blockId, editingCell.path), text)
-                );
+                if (text !== editingCell.text) {
+                  const root = cellTarget.current?.closest<HTMLElement>('[data-block-id]');
+                  const updated = root ? applyCellEdit(root, editingCell.path, text) : null;
+                  if (updated !== null) {
+                    setCellEdits((prev) => new Map(prev).set(editingCell.blockId, updated));
+                  }
+                }
                 closeCellEditor();
               }}
             />
